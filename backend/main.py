@@ -1,5 +1,6 @@
 
 import os
+import logging
 from pathlib import Path
 from typing import List, Dict
 
@@ -9,6 +10,9 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger("ZENVORA")
 
 BASE = Path(__file__).resolve().parent
 FRONTEND = BASE.parent / "frontend"
@@ -23,11 +27,13 @@ app.mount(
     name="assets"
 )
 
+
 class ChatRequest(BaseModel):
     messages: List[Dict[str, str]] = Field(
         min_length=1,
         max_length=30
     )
+
 
 @app.get("/api/health")
 async def health():
@@ -36,17 +42,27 @@ async def health():
         "app": os.getenv("APP_NAME", "ZENVORA")
     }
 
+
 @app.post("/api/chat")
 async def chat(body: ChatRequest):
 
-    base_url = os.getenv("AI_BASE_URL", "").rstrip("/")
-    api_key = os.getenv("AI_API_KEY", "")
-    model = os.getenv("AI_MODEL", "")
+    base_url = os.getenv(
+        "AI_BASE_URL", "https://api.openai.com/v1"
+    ).rstrip("/")
+
+    api_key = os.getenv("AI_API_KEY", "").strip()
+    model = os.getenv("AI_MODEL", "gpt-4o-mini").strip()
 
     if not api_key or api_key == "put_your_key_here":
         raise HTTPException(
-            503,
-            "AI provider is not configured."
+            status_code=503,
+            detail="AI API key is not configured."
+        )
+
+    if not base_url or not model:
+        raise HTTPException(
+            status_code=503,
+            detail="AI configuration is incomplete."
         )
 
     safe_messages = []
@@ -58,14 +74,17 @@ async def chat(body: ChatRequest):
         if role not in ("user", "assistant"):
             continue
 
-        if isinstance(content, str):
+        if isinstance(content, str) and content.strip():
             safe_messages.append({
                 "role": role,
                 "content": content[:8000]
             })
 
     if not safe_messages:
-        raise HTTPException(400, "No valid messages.")
+        raise HTTPException(
+            status_code=400,
+            detail="No valid messages."
+        )
 
     payload = {
         "model": model,
@@ -97,24 +116,50 @@ async def chat(body: ChatRequest):
             )
 
         if response.status_code >= 400:
+            logger.error(
+                "AI provider returned HTTP %s: %s",
+                response.status_code,
+                response.text[:1500]
+            )
+
             raise HTTPException(
-                502,
-                "AI provider error. Check configuration."
+                status_code=502,
+                detail="AI provider error. Check Render Logs."
             )
 
         data = response.json()
+
         answer = data["choices"][0]["message"]["content"]
+
+        if not isinstance(answer, str):
+            raise ValueError("AI response content is not text.")
 
         return {"reply": answer}
 
     except HTTPException:
         raise
 
-    except Exception:
+    except httpx.TimeoutException:
+        logger.exception("AI provider request timed out.")
         raise HTTPException(
-            502,
-            "Could not connect to AI provider."
+            status_code=504,
+            detail="AI provider timed out."
         )
+
+    except httpx.RequestError:
+        logger.exception("Could not connect to AI provider.")
+        raise HTTPException(
+            status_code=502,
+            detail="Could not connect to AI provider."
+        )
+
+    except Exception:
+        logger.exception("Unexpected AI response error.")
+        raise HTTPException(
+            status_code=502,
+            detail="Unexpected AI response error."
+        )
+
 
 @app.get("/{full_path:path}")
 async def frontend(full_path: str):
@@ -125,4 +170,3 @@ async def frontend(full_path: str):
         return FileResponse(candidate)
 
     return FileResponse(FRONTEND / "index.html")
-  
