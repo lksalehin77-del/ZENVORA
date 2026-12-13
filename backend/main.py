@@ -1,172 +1,151 @@
-
-import os
+"""ZENVORA backend - Phase 1: secure OpenAI chat (streaming), health check, static PWA."""
+import asyncio
+import json
 import logging
+import os
+import time
+from collections import defaultdict, deque
 from pathlib import Path
-from typing import List, Dict
+from typing import Literal
 
 import httpx
-from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("ZENVORA")
+log = logging.getLogger("zenvora")
 
-BASE = Path(__file__).resolve().parent
-FRONTEND = BASE.parent / "frontend"
+OPENAI_URL = "https://api.openai.com/v1/chat/completions"
+FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 
-load_dotenv(BASE / ".env")
-
-app = FastAPI(title="ZENVORA Phone Assistant")
-
-app.mount(
-    "/assets",
-    StaticFiles(directory=FRONTEND / "assets"),
-    name="assets"
+SYSTEM_PROMPT = (
+    "You are ZENVORA, a smart, friendly personal AI assistant. "
+    "Reply in the same language the user writes in: Bangla, Banglish (Bangla in English letters) or English. "
+    "Be clear and concise. Never claim to control the phone or do things you cannot do."
 )
+
+app = FastAPI(title="ZENVORA", version="0.1.0")
+
+
+def get_key() -> str:
+    return os.getenv("OPENAI_API_KEY", "").strip()
+
+
+def get_model() -> str:
+    return os.getenv("OPENAI_MODEL", "gpt-4o-mini").strip()
+
+
+class Message(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=4000)
 
 
 class ChatRequest(BaseModel):
-    messages: List[Dict[str, str]] = Field(
-        min_length=1,
-        max_length=30
-    )
+    messages: list[Message] = Field(min_length=1, max_length=30)
 
 
-@app.get("/api/health")
+# ---- simple in-memory rate limit: 20 requests / minute / IP ----
+_hits: dict[str, deque] = defaultdict(deque)
+LIMIT, WINDOW = 20, 60
+
+
+def rate_limited(ip: str) -> bool:
+    now = time.time()
+    q = _hits[ip]
+    while q and now - q[0] > WINDOW:
+        q.popleft()
+    if len(q) >= LIMIT:
+        return True
+    q.append(now)
+    return False
+
+
+def client_ip(request: Request) -> str:
+    fwd = request.headers.get("x-forwarded-for")
+    if fwd:
+        return fwd.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def sse(obj: dict) -> str:
+    return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
+
+
+def friendly_error(status: int) -> str:
+    if status == 401:
+        return "AI key is invalid or missing on the server. Check OPENAI_API_KEY."
+    if status == 429:
+        return "AI quota or rate limit reached. Check your OpenAI billing, or try again soon."
+    if status == 404:
+        return "The selected AI model was not found. Check OPENAI_MODEL."
+    return "The AI service had a problem. Please try again."
+
+
+@app.get("/health")
 async def health():
-    return {
-        "status": "ok",
-        "app": os.getenv("APP_NAME", "ZENVORA")
-    }
+    return {"status": "ok", "time": int(time.time())}
+
+
+@app.get("/api/status")
+async def status():
+    return {"ok": True, "key_configured": bool(get_key()), "model": get_model()}
 
 
 @app.post("/api/chat")
-async def chat(body: ChatRequest):
-
-    base_url = os.getenv(
-        "AI_BASE_URL", "https://api.openai.com/v1"
-    ).rstrip("/")
-
-    api_key = os.getenv("AI_API_KEY", "").strip()
-    model = os.getenv("AI_MODEL", "gpt-4o-mini").strip()
-
-    if not api_key or api_key == "put_your_key_here":
-        raise HTTPException(
-            status_code=503,
-            detail="AI API key is not configured."
-        )
-
-    if not base_url or not model:
-        raise HTTPException(
-            status_code=503,
-            detail="AI configuration is incomplete."
-        )
-
-    safe_messages = []
-
-    for item in body.messages:
-        role = item.get("role")
-        content = item.get("content")
-
-        if role not in ("user", "assistant"):
-            continue
-
-        if isinstance(content, str) and content.strip():
-            safe_messages.append({
-                "role": role,
-                "content": content[:8000]
-            })
-
-    if not safe_messages:
-        raise HTTPException(
-            status_code=400,
-            detail="No valid messages."
-        )
+async def chat(req: ChatRequest, request: Request):
+    if rate_limited(client_ip(request)):
+        return JSONResponse({"error": "Too many requests. Wait a minute and try again."}, status_code=429)
+    if not get_key():
+        return JSONResponse({"error": "Server has no OPENAI_API_KEY set."}, status_code=503)
 
     payload = {
-        "model": model,
-        "messages": [
-            {
-                "role": "system",
-                "content": (
-                    "You are ZENVORA, a helpful personal assistant. "
-                    "Reply in Bangla, Banglish or English according "
-                    "to the user's language. Be clear and practical. "
-                    "Never claim to control the phone unless an "
-                    "authorized tool actually performed the action."
-                )
-            },
-            *safe_messages
-        ],
-        "temperature": 0.7
+        "model": get_model(),
+        "stream": True,
+        "messages": [{"role": "system", "content": SYSTEM_PROMPT}] + [m.model_dump() for m in req.messages],
     }
+    headers = {"Authorization": f"Bearer {get_key()}", "Content-Type": "application/json"}
 
-    try:
-        async with httpx.AsyncClient(timeout=60) as client:
-            response = await client.post(
-                f"{base_url}/chat/completions",
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json"
-                },
-                json=payload
-            )
+    async def gen():
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=15.0)) as client:
+                for attempt in range(3):
+                    try:
+                        async with client.stream("POST", OPENAI_URL, headers=headers, json=payload) as r:
+                            if r.status_code in (429, 500, 502, 503) and attempt < 2:
+                                await asyncio.sleep(1.5 * (attempt + 1))
+                                continue
+                            if r.status_code != 200:
+                                body = (await r.aread()).decode("utf-8", "ignore")[:300]
+                                log.warning("OpenAI error %s: %s", r.status_code, body)
+                                yield sse({"error": friendly_error(r.status_code)})
+                                return
+                            async for line in r.aiter_lines():
+                                if not line.startswith("data: "):
+                                    continue
+                                data = line[6:]
+                                if data == "[DONE]":
+                                    break
+                                try:
+                                    delta = json.loads(data)["choices"][0]["delta"].get("content")
+                                except (KeyError, IndexError, json.JSONDecodeError):
+                                    continue
+                                if delta:
+                                    yield sse({"t": delta})
+                            yield sse({"done": True})
+                            return
+                    except (httpx.ConnectError, httpx.ReadTimeout, httpx.ConnectTimeout):
+                        if attempt == 2:
+                            raise
+                        await asyncio.sleep(1.5 * (attempt + 1))
+        except Exception:  # never leak internals
+            log.exception("chat failed")
+            yield sse({"error": "Could not reach the AI service. Please try again."})
 
-        if response.status_code >= 400:
-            logger.error(
-                "AI provider returned HTTP %s: %s",
-                response.status_code,
-                response.text[:1500]
-            )
-
-            raise HTTPException(
-                status_code=502,
-                detail="AI provider error. Check Render Logs."
-            )
-
-        data = response.json()
-
-        answer = data["choices"][0]["message"]["content"]
-
-        if not isinstance(answer, str):
-            raise ValueError("AI response content is not text.")
-
-        return {"reply": answer}
-
-    except HTTPException:
-        raise
-
-    except httpx.TimeoutException:
-        logger.exception("AI provider request timed out.")
-        raise HTTPException(
-            status_code=504,
-            detail="AI provider timed out."
-        )
-
-    except httpx.RequestError:
-        logger.exception("Could not connect to AI provider.")
-        raise HTTPException(
-            status_code=502,
-            detail="Could not connect to AI provider."
-        )
-
-    except Exception:
-        logger.exception("Unexpected AI response error.")
-        raise HTTPException(
-            status_code=502,
-            detail="Unexpected AI response error."
-        )
+    return StreamingResponse(gen(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
-@app.get("/{full_path:path}")
-async def frontend(full_path: str):
-
-    candidate = FRONTEND / full_path
-
-    if full_path and candidate.is_file():
-        return FileResponse(candidate)
-
-    return FileResponse(FRONTEND / "index.html")
+# Static PWA must be mounted last so API routes win.
+if FRONTEND_DIR.exists():
+    app.mount("/", StaticFiles(directory=str(FRONTEND_DIR), html=True), name="frontend")
