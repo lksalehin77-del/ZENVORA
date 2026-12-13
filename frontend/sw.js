@@ -1,37 +1,9 @@
-const CACHE = "zenvora-phone-v1";
-const FILES = [
-  "/",
-  "/assets/style.css",
-  "/assets/app.js",
-  "/assets/icon.svg",
-  "/manifest.webmanifest"
-];
-
-self.addEventListener("install", event => {
-  event.waitUntil(
-    caches.open(CACHE).then(cache => cache.addAll(FILES))
-  );
-});
-
-self.addEventListener("activate", event => {
-  event.waitUntil(
-    caches.keys().then(keys =>
-      Promise.all(
-        keys.filter(key => key !== CACHE).map(key => caches.delete(key))
-      )
-    )
-  );
-});
-
-self.addEventListener("fetch", event => {
-  if (
-    event.request.method !== "GET" ||
-    new URL(event.request.url).pathname.startsWith("/api/")
-  ) return;
-
-  event.respondWith(
-    caches.match(event.request).then(
-      cached => cached || fetch(event.request)
-    )
-  );
+const CACHE = "zenvora-v1";
+const SHELL = ["/", "/index.html", "/manifest.json", "/icon-192.png", "/icon-512.png"];
+self.addEventListener("install", e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL))); self.skipWaiting(); });
+self.addEventListener("activate", e => { e.waitUntil(caches.keys().then(k => Promise.all(k.filter(x => x !== CACHE).map(x => caches.delete(x))))); self.clients.claim(); });
+self.addEventListener("fetch", e => {
+  const u = new URL(e.request.url);
+  if (u.pathname.startsWith("/api/") || u.pathname === "/health" || e.request.method !== "GET") return;
+  e.respondWith(fetch(e.request).then(r => { const cp = r.clone(); caches.open(CACHE).then(c => c.put(e.request, cp)); return r; }).catch(() => caches.match(e.request)));
 });
