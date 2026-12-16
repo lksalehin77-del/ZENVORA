@@ -13,6 +13,8 @@ import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
 import android.view.ViewGroup
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
@@ -67,7 +69,7 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
 
         val mic = Button(this).apply {
             text = "🎤"
-            textSize = 24f
+            textSize = 20f
             setOnClickListener { startListening() }
             setOnLongClickListener {
                 lang = if (lang == "bn-BD") "en-US" else "bn-BD"
@@ -75,25 +77,64 @@ class MainActivity : Activity(), TextToSpeech.OnInitListener {
                 true
             }
         }
-        root.addView(mic, FrameLayout.LayoutParams(170, 170).apply {
-            gravity = Gravity.BOTTOM or Gravity.END
-            setMargins(0, 0, 40, 220)
+        mic.alpha = 0.75f
+        root.addView(mic, FrameLayout.LayoutParams(130, 130).apply {
+            gravity = Gravity.TOP or Gravity.END
+            setMargins(0, 500, 10, 0)
         })
+        makeDraggable(mic)
 
         val setup = Button(this).apply {
             text = "⚙"
             setOnClickListener { showSetup() }
         }
-        root.addView(setup, FrameLayout.LayoutParams(130, 130).apply {
-            gravity = Gravity.BOTTOM or Gravity.END
-            setMargins(0, 0, 60, 60)
+        setup.alpha = 0.75f
+        root.addView(setup, FrameLayout.LayoutParams(100, 100).apply {
+            gravity = Gravity.TOP or Gravity.END
+            setMargins(0, 680, 20, 0)
         })
+        makeDraggable(setup)
 
         setContentView(root)
         web.loadUrl(SITE)
 
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC)
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun makeDraggable(v: View) {
+        var dX = 0f
+        var dY = 0f
+        var startX = 0f
+        var startY = 0f
+        var downTime = 0L
+        v.setOnTouchListener { view, e ->
+            when (e.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    dX = view.x - e.rawX
+                    dY = view.y - e.rawY
+                    startX = e.rawX
+                    startY = e.rawY
+                    downTime = System.currentTimeMillis()
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    view.x = e.rawX + dX
+                    view.y = e.rawY + dY
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    val moved = Math.abs(e.rawX - startX) > 15 || Math.abs(e.rawY - startY) > 15
+                    if (!moved) {
+                        if (System.currentTimeMillis() - downTime > 600) view.performLongClick()
+                        else view.performClick()
+                    }
+                    true
+                }
+                else -> false
+            }
         }
     }
 
