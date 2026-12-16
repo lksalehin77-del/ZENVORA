@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">ZENVORA</string>
+    <string name="accessibility_desc">ZENVORA voice commands diye phone control (home, back, scroll, tap)</string>
+</resources>
